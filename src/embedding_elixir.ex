@@ -1,74 +1,52 @@
-defmodule Mnemosyne.Embedding do
 
+defmodule Mnemosyne.Embedding do
   use GenServer
   @name __MODULE__
-
-  alias Bumblebee.Text.TextEmbedding
-  require Nx
-  alias Scholar.Preprocessing
+  @serving_name :mnemo_emb
 
   @moduledoc """
   Provides a GenServer to generate a normalized embedding for a given text using Bumblebee and Scholar.
+  Uses a supervised Nx.Serving for batching and fast inference, and ensures EXLA is used as backend.
   Intended to be called from Gleam via Erlang FFI (Glixir).
   """
 
-  @model {:hf, "sentence-transformers/all-MiniLM-L6-v2"}
-
-  # GenServer API
+  # Public API to start the GenServer only
   def start_link(opts) do
-    GenServer.start_link(__MODULE__,opts,name: @name)
+    GenServer.start_link(__MODULE__, opts, name: @name)
+  end
+
+  # Build the Nx.Serving with pinned shapes and EXLA config
+  def build_serving() do
+    Nx.Defn.default_options(compiler: EXLA, client: :host)
+    {:ok, model} = Bumblebee.load_model({:hf, "sentence-transformers/all-MiniLM-L6-v2"})
+    {:ok, tokenizer} = Bumblebee.load_tokenizer({:hf, "sentence-transformers/all-MiniLM-L6-v2"})
+    Bumblebee.Text.TextEmbedding.text_embedding(model, tokenizer,
+      output_pool: :mean_pooling,
+      output_attribute: :hidden_state,
+      compile: [batch_size: 8, sequence_length: 128],
+      defn_options: [compiler: EXLA, client: :host]
+    )
   end
 
   @impl true
-  def init(_state) do
-    # Load model and tokenizer once at startup
-    case {Bumblebee.load_model(@model), Bumblebee.load_tokenizer(@model)} do
-      {{:ok, model_info}, {:ok, tokenizer}} ->
-        serving = TextEmbedding.text_embedding(model_info, tokenizer,
-          output_pool: :mean_pooling,
-          output_attribute: :hidden_state
-        )
-        {:ok, %{serving: serving}}
-      {error, _} ->
-        {:stop, {:model_load_error, error}}
-      {_, error} ->
-        {:stop, {:tokenizer_load_error, error}}
-    end
-  end
+  def init(_state), do: {:ok, %{}}
 
   @impl true
-
-
-  def handle_call({"embed", text}, _from, %{serving: serving} = state) when is_binary(text) do
-    IO.inspect({"embed", text}, label: "handle_call matched: embed")
-    case embed(serving, text) do
-      {:ok, embedding} -> {:reply, embedding, state}
-      {:error, reason} -> {:reply, {:error, reason}, state}
-    end
-  end
-
-  def handle_call(msg, _from, state) do
-    IO.inspect(msg, label: "handle_call unmatched")
-    {:reply, {:error, :unknown_call}, state}
-  end
-
-  def handle_call(_msg, _from, state) do
-    {:reply, {:error, :unknown_call}, state}
-  end
-
-  # Embedding logic
-  @doc """
-  Returns a normalized embedding for the given text.
-  """
-  # @spec removed: embed/2 is now used internally only
-  def embed(serving, text) when is_binary(text) do
+  def handle_call({"embed", text}, _from, state) when is_binary(text) do
+    t0 = System.monotonic_time(:microsecond)
     try do
       result =
-        Nx.Serving.run(serving, text)[:embedding]
-        |> Preprocessing.normalize()
-      {:ok, Nx.to_flat_list(result)}
+        Nx.Serving.batched_run(@serving_name, text)
+        |> Map.fetch!(:embedding)
+        |> Scholar.Preprocessing.normalize()
+        |> Nx.to_flat_list()
+      t1 = System.monotonic_time(:microsecond)
+      IO.inspect((t1 - t0)/1_000, label: "serving_ms")
+      {:reply, {:ok, result}, state}
     rescue
-      e -> {:error, Exception.message(e)}
+      e -> {:reply, {:error, Exception.message(e)}, state}
     end
   end
+
+  def handle_call(_msg, _from, state), do: {:reply, {:error, :unknown_call}, state}
 end
